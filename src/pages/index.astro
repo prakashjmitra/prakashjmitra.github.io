@@ -1,16 +1,27 @@
 ---
+import { getCollection } from 'astro:content';
+import BaseLayout from '../layouts/BaseLayout.astro';
+
+const posts = (await getCollection('blog', ({ data }) => !data.draft)).sort(
+  (a, b) => b.data.pubDate.valueOf() - a.data.pubDate.valueOf()
+);
 ---
 
-<html lang="en">
-	<head>
-		<meta charset="utf-8" />
-		<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-		<link rel="icon" href="/favicon.ico" />
-		<meta name="viewport" content="width=device-width" />
-		<meta name="generator" content={Astro.generator} />
-		<title>Astro</title>
-	</head>
-	<body>
-		<h1>Astro</h1>
-	</body>
-</html>
+<BaseLayout title="Prakash Josh Mitra — Build Log">
+  <h1>Build Log & Notes</h1>
+  <p>Short devlogs, TILs, and side-project write-ups shipped straight from Git.</p>
+
+  <ul style="list-style: none; padding: 0; display: grid; gap: 1.25rem; margin-top: 2rem;">
+    {posts.map((post) => (
+      <li style="border-bottom: 1px solid var(--border); padding-bottom: 1rem;">
+        <div style="font-size: 0.85rem; color: var(--muted);">
+          {post.data.pubDate.toISOString().slice(0, 10)} · {post.data.kind}
+        </div>
+        <a href={`/blog/${post.id}/`} style="font-size: 1.2rem; font-weight: 600;">
+          {post.data.title}
+        </a>
+        <p style="margin: 0.35rem 0 0; color: var(--muted);">{post.data.description}</p>
+      </li>
+    ))}
+  </ul>
+</BaseLayout>

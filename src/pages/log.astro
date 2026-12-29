@@ -1,0 +1,19 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+
+const entries = [
+  { date: '2026-12-29', note: 'Deployed Astro minimal site to prakashjmitra.github.io via GitHub Actions.' },
+];
+---
+
+<BaseLayout title="Log — Prakash Josh Mitra">
+  <h1>/log</h1>
+  <p style="color: var(--muted);">Dated one-liners for commits, eval runs, and small fixes.</p>
+  <ul style="padding-left: 1.1rem; display: grid; gap: 0.6rem;">
+    {entries.map((entry) => (
+      <li>
+        <strong>{entry.date}</strong> — {entry.note}
+      </li>
+    ))}
+  </ul>
+</BaseLayout>
