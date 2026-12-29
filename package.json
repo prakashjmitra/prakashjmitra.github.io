@@ -9,9 +9,12 @@
     "dev": "astro dev",
     "build": "astro build",
     "preview": "astro preview",
-    "astro": "astro"
+    "astro": "astro",
+    "post": "node scripts/new-post.mjs"
   },
   "dependencies": {
     "astro": "^7.5.4"
   }
+  
+  
 }
