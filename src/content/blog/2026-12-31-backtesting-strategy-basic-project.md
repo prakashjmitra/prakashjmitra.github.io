@@ -1,82 +1,106 @@
 ---
 title: "Backtesting strategy basic project"
-description: "How I built a deterministic MARKET/SIGNAL/ORDER/FILL loop with next-bar execution, slippage sweeps, and automated pytest perturbation tests—and why a 20/50 MA crossover still lagged SPY."
-pubDate: 2026-12-30
+description: "Moving from a single-file prototype to an installable src/backtester package, unifying gross and net fill streams, and adding edge-case and accounting-invariant pytest checks."
+pubDate: 2026-12-31
 tags: ["devlog"]
 kind: "devlog"
 ---
-Vectorized backtests are fast, right up until they quietly lie to you. One misplaced `.shift()`, a rolling statistic computed before a split, or an accidental same-bar fill can turn a mediocre rule into a "promising" equity curve.
+Once a prototype passes its first round of lookahead checks, the next risk isn't usually a missing strategy—it's quiet structural drift. Running `pytest` with `PYTHONPATH=.` gets brittle fast, and maintaining two separate `gross` and `net` ledgers opens the door to subtle divergence whenever a fee or slippage check rejects an order on one side.
 
-To keep alpha evaluation honest, I built a compact event-driven backtester (`event-backtester`) in Python with explicit point-in-time (PIT) slicing, next-bar open execution, separate gross and net ledgers, and automated no-lookahead tests.
+In this pass, I refactored `event-backtester` from a single `prototype.py` into an installable `src/backtester` package, unified gross and net equity onto a single canonical fill stream, and expanded the test suite to lock down edge cases and accounting invariants.
 
-## Event Loop and Point-in-Time Guardrails
+## Moving to a `src/` Package Layout
 
-The core engine in `prototype.py` processes `MARKET`, `SIGNAL`, `ORDER`, and `FILL` events deterministically through a FIFO `collections.deque`, marking portfolios to market on bar `close` after queued events for that bar settle.
+Instead of keeping data bars, signal rules, benchmarking, metrics, and the FIFO event loop in one script, I split them into cohesive modules under `src/backtester/` backed by `pyproject.toml`:
 
-Two structural constraints do most of the heavy lifting:
-
-1. **Strict PIT history slicing:** Signal functions (`ma_crossover_signal` and `zscore_mean_reversion_signal`) only see `bars[: idx + 1]`.
-2. **Next-bar open fills:** Orders emitted on bar `t` queue as `pending_order` and execute on bar `t + 1`'s `open` price with adverse basis-point slippage and per-share commissions (`max($1.00, shares * $0.005)`).
-
-```python
-signal = ma_crossover_signal(
-    bars[: idx + 1],
-    fast=fast_window,
-    slow=slow_window,
-)
-if signal == "BUY" and shares == 0:
-    events.append(("SIGNAL", idx, "BUY"))
-elif signal == "SELL" and shares > 0:
-    events.append(("SIGNAL", idx, "SELL"))
+```text
+event-backtester/
+├── pyproject.toml
+├── run_backtest.py
+├── src/
+│   └── backtester/
+│       ├── __init__.py
+│       ├── types.py
+│       ├── strategies.py
+│       ├── metrics.py
+│       ├── benchmark.py
+│       └── engine.py
+└── tests/
+    ├── test_no_lookahead.py
+    └── test_edge_cases.py
 ```
 
-I also track `gross_cash`/`gross_shares` alongside `cash`/`shares` so transaction costs never alter pre-cost signal eligibility or mask gross-to-net Sharpe decay. For apples-to-apples comparisons, `compute_benchmark_equity` mirrors the same `$100,000` starting cash, `100`-share sizing, next-bar fill rule, and cost model on `SPY`.
+With an editable install (`pip install -e ".[dev]"`), `pytest -v` now discovers `configfile: pyproject.toml` and resolves `backtester` directly—no `PYTHONPATH=.` overrides required.
 
-## Proving Zero Lookahead with `pytest`
+## One Canonical Fill Stream for Gross and Net Equity
 
-Code reviews catch obvious leaks; perturbation tests catch subtle ones. In `tests/test_no_lookahead.py`, I copy `data/SPY.csv` to a temporary file, sharply perturb `open` (`* 1.50`) and `close` (`* 0.50`) **after index 200**, and assert that the backtest output up to index `200` is bit-for-bit identical while the post-cutoff tail actually changes.
+Previously, the engine tracked `gross_cash`/`gross_shares` separately from `cash`/`shares`. That works on happy paths, but if cash is tight near an order boundary, a commission or slippage charge can reject the net fill while the gross ledger quietly takes the trade—meaning the two curves no longer represent the same trade sequence.
+
+The fix in `src/backtester/engine.py` is to run **one canonical position/cash ledger** and accumulate realized slippage and commission drag on every executed fill:
+
+```python
+slip_cost = (fill_price - raw_price) * qty
+trade_drag = slip_cost + fee
+cumulative_cost_drag += trade_drag
+bar_cost_drag += trade_drag
+bar_notional += notional
+fills += 1
+```
+
+At the end of each bar:
+
+```python
+net_equity = cash + shares * bar.close
+gross_equity = net_equity + cumulative_cost_drag
+```
+
+Gross and net equity are now derived from the exact same fills, and I also surface `turnover` (`traded_notional.sum() / avg_equity`) directly in the run summary.
+
+## Locking Down Edge Cases and Accounting Invariants
+
+Alongside the four parametrized no-lookahead checks in `tests/test_no_lookahead.py`, I added `tests/test_edge_cases.py` to cover:
+
+- **Insufficient cash:** verifies that a valid upward MA crossover is safely rejected when `initial_cash` can't cover `100` shares plus fees.
+- **Flat-position sells:** verifies that downward crossovers while `shares == 0` don't create negative positions or phantom fees.
+- **Degenerate equity curves:** confirms `sharpe_ratio`, `annualized_return`, and `max_drawdown` return `0.0` for flat, single-bar, empty, or non-positive series.
+- **Gross-vs.-net invariant:** checks across both `ma_crossover` and `mean_reversion` and all slippage levels (`0.0`, `2.0`, `10.0`, `25.0 bps`) that `gross_equity == net_equity + cumulative_cost_drag` on every bar, with monotonically non-decreasing `cumulative_cost_drag`.
 
 ```python
 @pytest.mark.parametrize("strategy", ["ma_crossover", "mean_reversion"])
-def test_no_lookahead_after_index_200(tmp_path: Path, strategy: str) -> None:
-    perturbed_df = base_df.copy()
-    perturbed_df.loc[cutoff + 1 :, "open"] *= 1.50
-    perturbed_df.loc[cutoff + 1 :, "close"] *= 0.50
-    perturbed_df.to_csv(perturbed_csv, index=False)
-
-    base_out = run_backtest(csv_path=str(source_csv), strategy=strategy, verbose=False)
-    pert_out = run_backtest(csv_path=str(perturbed_csv), strategy=strategy, verbose=False)
-
-    pd.testing.assert_frame_equal(
-        base_out.iloc[: cutoff + 1].reset_index(drop=True),
-        pert_out.iloc[: cutoff + 1].reset_index(drop=True),
-        check_exact=True,
+@pytest.mark.parametrize("slippage_bps", [0.0, 2.0, 10.0, 25.0])
+def test_gross_equals_net_plus_cumulative_cost_drag(
+    strategy: str,
+    slippage_bps: float,
+) -> None:
+    out = run_backtest(
+        csv_path=str(source_csv),
+        strategy=strategy,
+        slippage_bps=slippage_bps,
+        verbose=False,
     )
+    pd.testing.assert_series_equal(
+        out["gross_equity"],
+        out["net_equity"] + out["cumulative_cost_drag"],
+        check_names=False,
+        rtol=1e-12,
+        atol=1e-9,
+    )
+    assert (out["cumulative_cost_drag"].diff().fillna(0.0) >= 0.0).all()
 ```
 
-Running `PYTHONPATH=. pytest -v` inside `.venv` passes all four parametrized checks (`2` end-to-end strategy runs and `2` isolated signal checks):
+## Verification Output
+
+Running `pytest -v` and `python run_backtest.py` after the refactor confirmed everything stayed bit-for-bit consistent with the earlier baseline (`4` lookahead tests passing in `0.77s`), while adding `12.08x` turnover reporting:
 
 ```text
-tests/test_no_lookahead.py::test_no_lookahead_after_index_200[ma_crossover] PASSED
-tests/test_no_lookahead.py::test_no_lookahead_after_index_200[mean_reversion] PASSED
-tests/test_no_lookahead.py::test_signal_function_ignores_future_bars[ma_crossover_signal-59] PASSED
-tests/test_no_lookahead.py::test_signal_function_ignores_future_bars[zscore_mean_reversion_signal-59] PASSED
-4 passed in 0.52s
+=== Baseline Run (20/50 MA Crossover, 2.0 bps Slippage) ===
+[ma_crossover] Fills: 28 | Turnover: 12.08x | Final Gross: $122,716.01 | Final Net: $122,419.57 | Final Bench: $140,708.58
+Gross | CAGR:   3.02% | Sharpe:   0.59 | Max DD: -12.62%
+Net   | CAGR:   2.98% | Sharpe:   0.58 | Max DD: -12.72%
+Bench | Total:  40.71% | CAGR:   5.09% | Sharpe:   0.69 | Max DD: -11.34%
+Gross vs Bench | Rel Ret: -17.99% | CAGR Diff:  -2.07% | Excess Sharpe:  -0.11 | DD Diff (Strat - Bench):  -1.28%
+Net   vs Bench | Rel Ret: -18.29% | CAGR Diff:  -2.10% | Excess Sharpe:  -0.11 | DD Diff (Strat - Bench):  -1.38%
 ```
-
-## Results: 20/50 MA Crossover on `SPY`
-
-With `$100,000` initial cash, `100` shares per order, `$0.005`/share commission (`$1.00` minimum), and `28` fills at `2.0 bps` slippage, the 20/50 MA crossover lagged the matched buy-and-hold benchmark on every headline metric:
-
-| Series | Final Equity | CAGR | Sharpe | Max Drawdown | vs. Benchmark |
-| :--- | ---: | ---: | ---: | ---: | :--- |
-| **Gross (20/50 MA)** | `$122,716.01` | `3.02%` | `0.59` | `-12.62%` | `-17.99%` rel. return, `-0.11` excess Sharpe |
-| **Net (20/50 MA)** | `$122,419.57` | `2.98%` | `0.58` | `-12.72%` | `-18.29%` rel. return, `-0.11` excess Sharpe |
-| **Benchmark (Buy & Hold)** | `$140,708.58` | `5.09%` | `0.69` | `-11.34%` | `40.71%` total return under matching rules |
-
-### Slippage Sensitivity Sweep
-
-Sweeping slippage from `0.0` to `25.0 bps` shows how quickly execution friction compounds even on a modest trade count:
 
 | Slippage | Final Net Equity | Net CAGR | Gross Sharpe | Net Sharpe | Net Max Drawdown |
 | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -84,23 +108,19 @@ Sweeping slippage from `0.0` to `25.0 bps` shows how quickly execution friction 
 | `2.0 bps` | `$122,419.57` | `2.98%` | `0.59` | `0.58` | `-12.72%` |
 | `10.0 bps` | `$121,345.84` | `2.85%` | `0.59` | `0.56` | `-13.07%` |
 | `25.0 bps` | `$119,332.59` | `2.60%` | `0.59` | `0.51` | `-13.73%` |
-
-Even at `0.0 bps`, final net equity (`$122,688.01`) trailed buy-and-hold (`$140,708.58`), and moving to `25.0 bps` shaved `$3,355.42` off final net equity and dropped Net Sharpe from `0.59` to `0.51`.
 ## Shipped
--- Deterministic `MARKET` / `SIGNAL` / `ORDER` / `FILL` queue with strict `bars[: idx + 1]` slicing and next-bar `open` fills.
-- Adverse basis-point slippage, per-share commissions (`max($1.00, shares * $0.005)`), separate gross/net ledgers, and per-bar `traded_notional` turnover tracking.
-- Matched `SPY` buy-and-hold benchmark comparison, `0.0–25.0 bps` slippage sensitivity sweep, and `zscore_mean_reversion_signal` support.
-- Parametrized `pytest` perturbation suite (`4/4` passing in `0.52s`) verifying zero lookahead leakage after index `200`.
-
-### Bottleneck / Bug
+-- - Modular `src/backtester/` package (`types.py`, `strategies.py`, `metrics.py`, `benchmark.py`, `engine.py`) with `pyproject.toml` editable installation.
+- Canonical single-ledger fill stream computing `gross_equity = net_equity + cumulative_cost_drag` so gross and net curves never drift onto different trades.
+- Per-run turnover reporting (`12.08x` across `28` fills on the `SPY` 20/50 MA baseline).
+- New `tests/test_edge_cases.py` suite covering insufficient cash buy rejection, flat sell rejection, degenerate equity metrics, and the parametrized `gross_equity == net_equity + cumulative_cost_drag` invariant.
 
 ## Bottleneck / Bug
--- **Signal/alpha deficit:** On `SPY`, the 20/50 MA crossover lagged buy-and-hold even at `0.0 bps` (`$122,688.01` vs. `$140,708.58`), and higher slippage accelerated decay (`$3,355.42` lost from `0.0` to `25.0 bps`).
-- **Environment & CLI ergonomics:** Typing Python calls directly into `zsh` raised `zsh: number expected`, a `history` vs. `hisotry` typo broke initial logging, and `pytest` had to be invoked from `.venv` with `PYTHONPATH=.`.
-- **Single-file scope:** `prototype.py` still holds data loading, signals, execution, metrics, and reporting in one file without liquidity/volume caps.
+-- **Editable install friction (`BackendUnavailable`):** Running `pip install --no-build-isolation -e ".[dev]"` failed in `.venv` because `setuptools.build_meta` wasn't pre-installed in that virtual environment. Fixed by installing `setuptools`/`wheel` or allowing standard build isolation.
+- **Git push rejection:** `git push` was rejected because `origin/main` already had remote commits not yet integrated locally (`git pull --rebase origin main`).
+- **Execution realism limits:** Orders still assume infinite liquidity at the next bar's `open` without volume-participation caps or partial fills.
 
 ## Next
--- Run a head-to-head `compare_strategies.py` sweep comparing `ma_crossover` vs. `mean_reversion` turnover and Sharpe decay.
-- Split `prototype.py` into modular files (`fetch_data.py`, strategy modules, execution/ledger, metrics) with a packaged test path so `PYTHONPATH=.` isn't required.
-- Add walk-forward validation, position sizing rules, and volume-participation constraints before testing any multi-asset universe.
+-- Rebase onto `origin/main` (`git pull --rebase origin main`) and push the refactored `src/backtester` package and test suite.
+- Add volume-participation caps with partial fills so illiquid or oversized orders roll realistically across bars.
+- Run a rolling walk-forward evaluation comparing `ma_crossover` vs. `mean_reversion` turnover and net Sharpe decay out of sample.
 
